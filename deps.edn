@@ -2,13 +2,19 @@
 
  :mvn/repos {"clojars" {:url "https://repo.clojars.org/"}}
 
+ ;; The ClojureScript compiler is not a runtime dependency: a JVM consumer
+ ;; never loads it, and with Closure it is ~25 MB of classpath. A cljs
+ ;; consumer brings its own compiler (shadow-cljs does); this repository's
+ ;; cljs builds get it from the :cljs alias. hasch reaches it through
+ ;; incognito, so it is excluded there too.
  :deps {org.clojure/clojure {:mvn/version "1.11.1"}
-        org.clojure/clojurescript {:mvn/version "1.11.60"}
         org.clojure/data.codec {:mvn/version "0.1.1"}
         org.clojure/core.async {:mvn/version "1.6.681"}
-        org.replikativ/hasch {:mvn/version "0.4.100"}}
+        org.replikativ/hasch {:mvn/version "0.4.100"
+                              :exclusions [org.clojure/clojurescript]}}
 
- :aliases {:cljs {:extra-deps {thheller/shadow-cljs {:mvn/version "2.28.20"}}}
+ :aliases {:cljs {:extra-deps {org.clojure/clojurescript {:mvn/version "1.11.60"}
+                               thheller/shadow-cljs {:mvn/version "2.28.20"}}}
            :test {:extra-paths ["test"]
                   :extra-deps {lambdaisland/kaocha {:mvn/version "1.91.1392"}
                                lambdaisland/kaocha-cljs {:mvn/version "1.5.154"}}}

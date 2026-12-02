@@ -8,6 +8,11 @@ All notable changes to this project will be documented in this file. This change
   states, rekeying, message bounds, and Cacophony reference-vector coverage.
 
 ### Changed
+- `org.clojure/clojurescript` is no longer a runtime dependency (it is
+  excluded from hasch as well), so JVM consumers no longer get the
+  ClojureScript compiler and Closure (~25 MB) on their classpath. ClojureScript
+  consumers provide the compiler themselves, as shadow-cljs and a declared
+  `org.clojure/clojurescript` already do.
 - Correct legacy package metadata to declare the repository's Apache-2.0
   license.
 
