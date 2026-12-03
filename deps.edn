@@ -9,6 +9,7 @@
  ;; 0.3.78 declare only JVM dependencies, so nothing brings it in.
  :deps {org.clojure/clojure {:mvn/version "1.11.1"}
         org.clojure/data.codec {:mvn/version "0.1.1"}
+        org.bouncycastle/bcprov-jdk18on {:mvn/version "1.85"}
         org.clojure/core.async {:mvn/version "1.6.681"}
         org.replikativ/hasch {:mvn/version "0.4.105"}}
 
