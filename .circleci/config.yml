@@ -18,6 +18,7 @@ jobs:
       - image: clojure:temurin-25-tools-deps
     environment:
       GEHEIMNIS_REQUIRE_ML_KEM: "1"
+      GEHEIMNIS_REQUIRE_ML_DSA: "1"
     steps:
       - checkout
       - run:

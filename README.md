@@ -22,6 +22,21 @@ API, native on each platform.
 
 ---
 
+## Composite signatures
+
+`org.replikativ.geheimnis.composite-sign` implements the RFC 10073
+ML-DSA-65 + Ed25519 profile with an empty application context. It uses
+independent key seeds and requires both components to verify. Use these keys
+only for composite signatures.
+
+`generate-keypair`, `sign`, and `verify` return channels. Keys and signatures
+use the RFC's raw format (64-byte private key, 1,984-byte public key, and
+3,373-byte signature). The JVM also provides synchronous operations through
+Bouncy Castle. ClojureScript requires Web Crypto ML-DSA-65 with signature
+context support, available in Node 24.8 and later. In browsers that lack it,
+import `ml_dsa65` from `@noble/post-quantum/ml-dsa.js` and pass it to
+`set-ml-dsa-implementation!` before using the composite API.
+
 ## v2 status
 
 The v2 primitives — synchronous foundation, AES-256-GCM (AEAD), Ed25519
