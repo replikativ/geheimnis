@@ -3,6 +3,9 @@ All notable changes to this project will be documented in this file. This change
 
 ## [Unreleased][unreleased]
 ### Added
+- Add portable ML-KEM-768 key encapsulation on JVM and ClojureScript with
+  raw FIPS 203 public keys and ciphertexts for protocol integrations.
+- Add `Noise_XXhfs_25519+MLKEM768_AESGCM_SHA256` for hybrid forward secrecy.
 - Add a JVM/ClojureScript implementation of
   `Noise_XX_25519_AESGCM_SHA256`, including single-use handshake and transport
   states, rekeying, message bounds, and Cacophony reference-vector coverage.

@@ -13,10 +13,41 @@ jobs:
           name: Namespace loading must not initialize the CSPRNG
           command: clojure -M:test -m native-image-random
 
+  ml-kem:
+    docker:
+      - image: clojure:temurin-25-tools-deps
+    environment:
+      GEHEIMNIS_REQUIRE_ML_KEM: "1"
+    steps:
+      - checkout
+      - run:
+          name: Install Node 24
+          command: |
+            apt-get update
+            apt-get install -y --no-install-recommends curl
+            node_dist=node-v24.15.0-linux-x64
+            node_url=https://nodejs.org/dist/v24.15.0
+            cd /tmp
+            curl -fsSLO "$node_url/$node_dist.tar.gz"
+            curl -fsSLO "$node_url/SHASUMS256.txt"
+            grep "  $node_dist.tar.gz$" SHASUMS256.txt | sha256sum --check -
+            tar -xzf "$node_dist.tar.gz"
+            echo 'export PATH="/tmp/node-v24.15.0-linux-x64/bin:$PATH"' >> "$BASH_ENV"
+      - run:
+          name: Verify ML-KEM and hybrid Noise on the JVM
+          command: clojure -M:test -m kaocha.runner
+      - run:
+          name: Verify ML-KEM and hybrid Noise in ClojureScript
+          command: |
+            npm ci
+            npx shadow-cljs compile node-test
+            node target/node-test.js
+
 workflows:
   build-test-and-deploy:
     jobs:
       - rng-initialization
+      - ml-kem
       - tools/setup:
           context: dockerhub-deploy
           setup_cljs: true
@@ -49,6 +80,7 @@ workflows:
             - tools/unittest
             - tools/cljstest
             - rng-initialization
+            - ml-kem
       - tools/release:
           context:
             - github-token

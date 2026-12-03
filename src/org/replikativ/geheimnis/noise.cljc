@@ -11,17 +11,18 @@
    concurrently using an earlier state is rejected before a nonce can repeat.
    After any operation returns an error, discard the connection and its states.
 
-   This namespace intentionally implements one named suite instead of exposing
-   a configurable Noise construction. Protocol names are cryptographic domain
-   separators; casually substituting a primitive would define a different
-   protocol and risks dangerous cross-protocol interactions."
+   XXhfs additionally follows revision 1 of the Noise KEM-based Hybrid
+   Forward Secrecy extension. Its ML-KEM-768 ephemeral exchange protects
+   session confidentiality. Static authentication still uses X25519."
   (:require [clojure.core.async :as a]
             [org.replikativ.geheimnis.aead :as aead]
             [org.replikativ.geheimnis.codec :as codec]
             [org.replikativ.geheimnis.dh :as dh]
-            [org.replikativ.geheimnis.hash :as hash]))
+            [org.replikativ.geheimnis.hash :as hash]
+            [org.replikativ.geheimnis.kem :as kem]))
 
 (def protocol-name "Noise_XX_25519_AESGCM_SHA256")
+(def hybrid-protocol-name "Noise_XXhfs_25519+MLKEM768_AESGCM_SHA256")
 (def max-message-length 65535)
 
 (def ^:private hash-length 32)
@@ -84,7 +85,7 @@
 (defn- next-state [state updates]
   (assoc (merge state updates) ::guard (fresh-guard)))
 
-(defn- pad-protocol-name []
+(defn- pad-protocol-name [protocol-name]
   (let [name-bytes (codec/str->bytes protocol-name)]
     (if (<= (codec/blen name-bytes) hash-length)
       (codec/concat-bytes
@@ -114,8 +115,8 @@
   (let [[ck k] (hkdf2 (:ck symmetric) input-key-material)]
     (assoc symmetric :ck ck :cipher (cipher-state k))))
 
-(defn- initialize-symmetric [prologue]
-  (let [h (pad-protocol-name)]
+(defn- initialize-symmetric [protocol-name prologue]
+  (let [h (pad-protocol-name protocol-name)]
     (mix-hash {:ck h :h h :cipher (cipher-state nil)} prologue)))
 
 (defn- set-u8! [out index value]
@@ -228,7 +229,7 @@
         [send receive] (if (= role :initiator) [k1 k2] [k2 k1])]
     {:send (cipher-state send) :receive (cipher-state receive)}))
 
-(defn initialize
+(defn- initialize-handshake
   "Initialize a Noise XX handshake state.
 
    `role` is `:initiator` or `:responder`. `static-keypair` contains raw X25519
@@ -238,25 +239,37 @@
    * `:ephemeral-keypair` - fixed raw keypair for deterministic tests only
 
    Production callers should let the implementation generate ephemeral keys."
+  [protocol role static-keypair {:keys [prologue ephemeral-keypair]
+                                 :or {prologue empty-bytes}}]
+  (when-not (#{:initiator :responder} role)
+    (fail "Noise role must be :initiator or :responder" {:role role}))
+  (ensure-keypair "static" static-keypair)
+  (ensure-bytes "prologue" prologue)
+  (when ephemeral-keypair (ensure-keypair "ephemeral" ephemeral-keypair))
+  {::state-type :handshake
+   ::guard (fresh-guard)
+   :role role
+   :hybrid? (= protocol hybrid-protocol-name)
+   :step 0
+   :s static-keypair
+   :e ephemeral-keypair
+   :rs nil
+   :re nil
+   :symmetric (initialize-symmetric protocol prologue)
+   :complete? false
+   :transport nil})
+
+(defn initialize
+  "Initialize the classical XX suite. See initialize-xxhfs for hybrid forward secrecy."
   ([role static-keypair] (initialize role static-keypair {}))
-  ([role static-keypair {:keys [prologue ephemeral-keypair]
-                         :or {prologue empty-bytes}}]
-   (when-not (#{:initiator :responder} role)
-     (fail "Noise role must be :initiator or :responder" {:role role}))
-   (ensure-keypair "static" static-keypair)
-   (ensure-bytes "prologue" prologue)
-   (when ephemeral-keypair (ensure-keypair "ephemeral" ephemeral-keypair))
-   {::state-type :handshake
-    ::guard (fresh-guard)
-    :role role
-    :step 0
-    :s static-keypair
-    :e ephemeral-keypair
-    :rs nil
-    :re nil
-    :symmetric (initialize-symmetric prologue)
-    :complete? false
-    :transport nil}))
+  ([role static-keypair options]
+   (initialize-handshake protocol-name role static-keypair options)))
+
+(defn initialize-xxhfs
+  "Initialize XXhfs with X25519 and an ephemeral ML-KEM-768 exchange.
+   Takes the same role, static keypair and options as the classical suite."
+  [role static-keypair options]
+  (initialize-handshake hybrid-protocol-name role static-keypair options))
 
 (defn handshake-complete? [state]
   (true? (:complete? state)))
@@ -294,11 +307,18 @@
           (let [state (unwrap (a/<! (ensure-ephemeral state))
                               "Noise ephemeral key generation failed")
                 sym (mix-hash (:symmetric state) (get-in state [:e :public]))
+                kem-keypair (when (:hybrid? state)
+                              (unwrap (a/<! (kem/generate-keypair))
+                                      "Noise XXhfs e1 key generation failed"))
+                public (:public kem-keypair)
+                sym (if public (mix-hash sym public) sym)
                 {:keys [symmetric ciphertext]}
                 (unwrap (a/<! (encrypt-and-hash sym payload))
                         "Noise first message encryption failed")]
-            {:state (next-state state {:step 1 :symmetric symmetric})
-             :message (checked-message [(get-in state [:e :public]) ciphertext])})
+            {:state (next-state state {:step 1 :symmetric symmetric
+                                       :kem-private (:private kem-keypair)})
+             :message (checked-message [(get-in state [:e :public])
+                                        (or public empty-bytes) ciphertext])})
 
           (and (= role :responder) (= step 1))
           (let [state (unwrap (a/<! (ensure-ephemeral state))
@@ -308,6 +328,15 @@
                                              "Noise XX ee failed"))
                            "Noise XX ee failed")
                 sym-1 (mix-key sym-0 ee)
+                kem-result (when (:hybrid? state)
+                             (unwrap (a/<! (kem/encapsulate (:remote-kem-public state)))
+                                     "Noise XXhfs ekem1 encapsulation failed"))
+                encrypted-kem (when kem-result
+                                (unwrap (a/<! (encrypt-and-hash sym-1 (:ciphertext kem-result)))
+                                        "Noise XXhfs ekem1 encryption failed"))
+                sym-1 (if encrypted-kem
+                        (mix-key (:symmetric encrypted-kem) (:shared-secret kem-result))
+                        sym-1)
                 static-result (unwrap
                                (a/<! (encrypt-and-hash sym-1 (get-in state [:s :public])))
                                "Noise static key encryption failed")
@@ -317,8 +346,10 @@
                 sym-2 (mix-key (:symmetric static-result) es)
                 payload-result (unwrap (a/<! (encrypt-and-hash sym-2 payload))
                                        "Noise second payload encryption failed")]
-            {:state (next-state state {:step 2 :symmetric (:symmetric payload-result)})
+            {:state (next-state state {:step 2 :symmetric (:symmetric payload-result)
+                                       :remote-kem-public nil})
              :message (checked-message [(get-in state [:e :public])
+                                        (or (:ciphertext encrypted-kem) empty-bytes)
                                         (:ciphertext static-result)
                                         (:ciphertext payload-result)])})
 
@@ -361,30 +392,44 @@
             n (codec/blen message)]
         (cond
           (and (= role :responder) (= step 0))
-          (do
-            (when (< n dh-length)
-              (fail "Truncated Noise XX first message" {:actual n :minimum dh-length}))
+          (let [payload-offset (+ dh-length (if (:hybrid? state) kem/public-key-size 0))]
+            (when (< n payload-offset)
+              (fail "Truncated Noise first message" {:actual n :minimum payload-offset}))
             (let [re (slice message 0 dh-length)
-                  ciphertext (slice message dh-length n)
+                  remote-kem (when (:hybrid? state) (slice message dh-length payload-offset))
+                  ciphertext (slice message payload-offset n)
                   sym (mix-hash (:symmetric state) re)
+                  sym (if remote-kem (mix-hash sym remote-kem) sym)
                   result (unwrap (a/<! (decrypt-and-hash sym ciphertext))
                                  "Noise first payload decryption failed")]
-              {:state (next-state state {:step 1 :re re :symmetric (:symmetric result)})
+              {:state (next-state state {:step 1 :re re :remote-kem-public remote-kem
+                                         :symmetric (:symmetric result)})
                :payload (:plaintext result)}))
 
           (and (= role :initiator) (= step 1))
-          (do
-            (when (< n (+ dh-length dh-length tag-length tag-length))
-              (fail "Truncated Noise XX second message"
-                    {:actual n :minimum (+ dh-length dh-length tag-length tag-length)}))
+          (let [static-offset (+ dh-length (if (:hybrid? state)
+                                             (+ kem/ciphertext-size tag-length) 0))
+                payload-offset (+ static-offset dh-length tag-length)]
+            (when (< n (+ payload-offset tag-length))
+              (fail "Truncated Noise second message"
+                    {:actual n :minimum (+ payload-offset tag-length)}))
             (let [re (slice message 0 dh-length)
-                  encrypted-static (slice message dh-length (+ dh-length dh-length tag-length))
-                  encrypted-payload (slice message (+ dh-length dh-length tag-length) n)
+                  encrypted-static (slice message static-offset payload-offset)
+                  encrypted-payload (slice message payload-offset n)
                   sym-0 (mix-hash (:symmetric state) re)
                   ee (unwrap (a/<! (checked-dh (get-in state [:e :private]) re
                                                "Noise XX ee failed"))
                              "Noise XX ee failed")
                   sym-1 (mix-key sym-0 ee)
+                  sym-1 (if (:hybrid? state)
+                          (let [result (unwrap
+                                        (a/<! (decrypt-and-hash sym-1 (slice message dh-length static-offset)))
+                                        "Noise XXhfs ekem1 decryption failed")
+                                secret (unwrap
+                                        (a/<! (kem/decapsulate (:kem-private state) (:plaintext result)))
+                                        "Noise XXhfs ekem1 decapsulation failed")]
+                            (mix-key (:symmetric result) secret))
+                          sym-1)
                   static-result (unwrap (a/<! (decrypt-and-hash sym-1 encrypted-static))
                                         "Noise static key decryption failed")
                   rs (:plaintext static-result)
@@ -395,7 +440,7 @@
                   sym-2 (mix-key (:symmetric static-result) es)
                   payload-result (unwrap (a/<! (decrypt-and-hash sym-2 encrypted-payload))
                                          "Noise second payload decryption failed")]
-              {:state (next-state state {:step 2 :re re :rs rs
+              {:state (next-state state {:step 2 :re re :rs rs :kem-private nil
                                          :symmetric (:symmetric payload-result)})
                :payload (:plaintext payload-result)}))
 
