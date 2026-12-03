@@ -17,8 +17,8 @@ API, native on each platform.
 >
 > **v2 (`org.replikativ.geheimnis.*`) is a ground-up modern rewrite in progress**
 > — authenticated encryption (AES-256-GCM), Ed25519 signatures, X25519 key
-> agreement, HMAC/HKDF, a CSPRNG-only randomness source, portable across JVM /
-> browser / Node. Status below.
+> agreement, ML-KEM-768 key encapsulation, HMAC/HKDF, and a CSPRNG-only
+> randomness source. See the runtime requirements below.
 
 ---
 
@@ -38,12 +38,13 @@ before production use.
 | `…geheimnis.aead`  | AES-256-GCM authenticated encryption | async | ✅ |
 | `…geheimnis.sign`  | Ed25519 sign / verify | async | ✅ |
 | `…geheimnis.dh`    | X25519 key agreement | async | ✅ |
-| `…geheimnis.noise` | `Noise_XX_25519_AESGCM_SHA256` handshake and transport | async | 🧪 |
+| `…geheimnis.kem`   | ML-KEM-768 key generation, encapsulation, and decapsulation | async | ✅ |
+| `…geheimnis.noise` | Noise XX and hybrid XXhfs handshakes and transport | async | 🧪 |
 
 **Design principle — sync where possible, async only where forced.** Hashing,
 HMAC and HKDF are synchronous on both platforms (`goog.crypt` / `java.security`),
-so token verification (HS256) needs no async. Only AEAD and the elliptic curves
-use the async tier (Web Crypto on CLJS, `java.security` on the JVM), returning
+so token verification (HS256) needs no async. AEAD and public-key operations
+use the async tier (Web Crypto on CLJS, JCA on the JVM), returning
 `core.async` channels.
 
 **Randomness is CSPRNG-only** — `SecureRandom` on the JVM,
@@ -74,6 +75,27 @@ org.replikativ/geheimnis {:mvn/version "…"}
 
 A byte value is a JVM `byte[]` / CLJS `Uint8Array`; the `codec` helpers convert.
 
+### ML-KEM-768 for protocol integrations
+
+`org.replikativ.geheimnis.kem` provides three operations. Each returns a
+`core.async` channel containing the result or an exception.
+
+| Operation | Result |
+|---|---|
+| `(generate-keypair)` | `:public` is the 1,184-byte FIPS 203 encapsulation key. `:private` is DER PKCS#8. |
+| `(encapsulate public-key)` | `:ciphertext` is 1,088 bytes. `:shared-secret` is 32 bytes. |
+| `(decapsulate private-key ciphertext)` | The 32-byte shared secret. |
+
+Send the raw public key and ciphertext as byte strings. Keep the private key
+and shared secret local. An invalid ciphertext of the right length can
+produce an unrelated secret without an error. Use an authenticated protocol
+to confirm the exchange and derive its traffic keys.
+
+ML-KEM requires a JDK with JCA ML-KEM support (JDK 24+ or a vendor backport)
+or a JavaScript runtime with Web Crypto ML-KEM encapsulation (Node 24.7+ or
+a supporting browser in a secure context). Older runtimes return an exception with `:type
+:org.replikativ.geheimnis.kem/unsupported` when an ML-KEM operation is attempted.
+
 ### Noise XX transport
 
 `org.replikativ.geheimnis.noise` implements the exact named Noise revision 34
@@ -103,6 +125,33 @@ where appropriate.
 Noise supplies messages, not stream framing. WebSocket message boundaries work
 directly; byte-stream carriers must add an unambiguous length frame. Noise
 messages are limited to 65,535 bytes.
+
+### Hybrid Noise
+
+Call `initialize-xxhfs` on **both peers** to use
+`Noise_XXhfs_25519+MLKEM768_AESGCM_SHA256`. Pass the same roles, static
+X25519 keys, and agreed prologue as for classical XX, then use the same
+handshake and transport APIs.
+
+```clojure
+(require '[org.replikativ.geheimnis.noise :as noise])
+
+(noise/initialize-xxhfs :initiator local-static-keypair {:prologue prologue})
+```
+
+The suite follows the [Noise HFS revision 1 draft](https://raw.githubusercontent.com/noiseprotocol/noise_hfs_spec/master/noise_hfs.md).
+The initiator sends an ephemeral ML-KEM public key in message 1. The responder
+sends an encrypted KEM ciphertext in message 2, and both peers mix the KEM
+secret into the handshake before processing the responder's static key. The
+first payload is still cleartext. Hybrid forward secrecy protects recorded
+sessions against later breaks of the classical exchange. Static-key
+authentication still uses X25519, so applications must keep their existing
+peer identity checks.
+
+XXhfs has a distinct transcript and wire format. Peers must agree on the
+suite before starting the handshake. For a direct cutover, give the hybrid
+profile its own carrier identifier or prologue and upgrade both endpoints
+together.
 
 ## Development
 

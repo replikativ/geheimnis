@@ -9,6 +9,8 @@
             [clojure.core.async :as a]
             [org.replikativ.geheimnis.codec :as codec]
             [org.replikativ.geheimnis.dh :as dh]
+            [org.replikativ.geheimnis.kem :as kem]
+            [org.replikativ.geheimnis.kem-test :as kem-test]
             [org.replikativ.geheimnis.noise :as noise]))
 
 (def ^:private reference-vector
@@ -64,13 +66,11 @@
 (defn- bytes= [left right]
   (= (codec/bytes->hex left) (codec/bytes->hex right)))
 
-(defn- flip-first [bs]
-  #?(:clj (let [copy (java.util.Arrays/copyOf ^bytes bs (alength ^bytes bs))]
-            (aset copy 0 (unchecked-byte (bit-xor (aget copy 0) 1)))
-            copy)
-     :cljs (let [copy (.slice bs 0)]
-             (aset copy 0 (bit-xor (aget copy 0) 1))
-             copy)))
+(defn- flip-byte [bs index]
+  (let [copy (codec/sub-bytes bs (codec/blen bs))]
+    #?(:clj (aset-byte ^bytes copy index (unchecked-byte (bit-xor (aget ^bytes copy index) 1)))
+       :cljs (aset copy index (bit-xor (aget copy index) 1)))
+    copy))
 
 (defn- exercise-reference-vector []
   (a/go
@@ -188,7 +188,7 @@
                                   (codec/str->bytes "tamper me"))))
             tampered-result (a/<! (noise/decrypt-transport
                                    (:cipher received-after-rekey)
-                                   (flip-first (:message tampered-send))))
+                                   (flip-byte (:message tampered-send) 0)))
             oversized-handshake (a/<! (noise/write-message
                                        (noise/initialize :initiator is)
                                        (codec/zeros 65504)))
@@ -231,7 +231,7 @@
             i1 (unwrap (a/<! (noise/write-message init-0 (codec/zeros 0))))
             r1 (unwrap (a/<! (noise/read-message resp-0 (:message i1))))
             r2 (unwrap (a/<! (noise/write-message (:state r1) (codec/zeros 0))))
-            result (a/<! (noise/read-message (:state i1) (flip-first (:message r2))))]
+            result (a/<! (noise/read-message (:state i1) (flip-byte (:message r2) 0)))]
         (verify! (error-value? result) "tampered transcript is rejected")
         true)
       (catch #?(:clj Throwable :cljs :default) e e))))
@@ -283,4 +283,160 @@
      :cljs (async done
                   (a/go
                     (is (true? (a/<! (exercise-concurrent-send-ownership))))
+                    (done)))))
+
+(defn- exercise-xxhfs []
+  (a/go
+    (try
+      (let [alice (unwrap (a/<! (dh/generate-keypair)))
+            bob (unwrap (a/<! (dh/generate-keypair)))
+            payload (codec/str->bytes "hybrid Noise payload")
+            offer (a/<! (noise/write-message (noise/initialize-xxhfs :initiator alice {})
+                                             payload))]
+        (if (and (not (kem-test/require-ml-kem?))
+                 (= ::kem/unsupported (:type (ex-data (ex-cause offer)))))
+          (verify! (= :noise/crypto-error (:type (ex-data offer)))
+                   "XXhfs fails closed when the runtime lacks ML-KEM")
+          (let [i1 (unwrap offer)
+                r1 (unwrap (a/<! (noise/read-message
+                                  (noise/initialize-xxhfs :responder bob {}) (:message i1))))
+                r2 (unwrap (a/<! (noise/write-message (:state r1) payload)))
+                i2 (unwrap (a/<! (noise/read-message (:state i1) (:message r2))))
+                i3 (unwrap (a/<! (noise/write-message (:state i2) payload)))
+                r3 (unwrap (a/<! (noise/read-message (:state r2) (:message i3))))
+                initiator (:state i3)
+                responder (:state r3)
+                sender (:send (noise/transport-ciphers initiator))
+                receiver (:receive (noise/transport-ciphers responder))
+                transport (unwrap (a/<! (noise/encrypt-transport sender payload)))
+                received (unwrap (a/<! (noise/decrypt-transport receiver (:message transport))))]
+            (verify! (= (+ 32 1184 (codec/blen payload)) (codec/blen (:message i1)))
+                     "first message carries a raw ephemeral ML-KEM public key")
+            (verify! (= (+ 32 1088 16 32 16 16 (codec/blen payload)) (codec/blen (:message r2)))
+                     "second message carries encrypted ML-KEM ciphertext and static")
+            (verify! (every? #(bytes= payload %) [(:payload r1) (:payload i2) (:payload r3)
+                                                  (:payload received)])
+                     "handshake and transport payloads match")
+            (verify! (bytes= (noise/handshake-hash initiator) (noise/handshake-hash responder))
+                     "both sides agree on the XXhfs transcript"))))
+      (catch #?(:clj Throwable :cljs :default) e e))))
+
+(deftest xxhfs-transcript-and-transport
+  #?(:clj (let [result (a/<!! (exercise-xxhfs))]
+            (is (true? result) (str result)))
+     :cljs (async done
+                  (a/go
+                    (let [result (a/<! (exercise-xxhfs))]
+                      (is (true? result) (str result)))
+                    (done)))))
+
+;; Recorded with Netz's independent Python XXhfs peer (cryptography and
+;; noiseprotocol), including its random encapsulation. The keys are test-only.
+(def ^:private xxhfs-vector
+  {:prologue "bmV0ei9rYWJlbC1ub2lzZS92MgA"
+   :alice-static "AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE"
+   :bob-static "AgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgI"
+   :alice-e "AwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwM"
+   :kem-private
+   (str "MFQCAQAwCwYJYIZIAWUDBAQCBEKAQK_eUVFIwy6W9LJ2Pj9AL4zfWcho7_dxir93e31zBMBT7Q47EjTNVCAEa3g0lKI9quRJ"
+        "vIJPSgWzXSY3ofvM4MI")
+   :m1
+   (str "Xf7dO2vUf2-ijuFdlp1bsOpTd01Ii9r53xxuASSz7yJByw7OkwRA1kobUULuiGIfgqd9NydHJGUsYjXJxZy44IZaGC86Cojt"
+        "1WG6sD84FYnwbFWRAmmpMZhRg6FjKEUEU8BFGTql85qo-gyGUn8y1iep9xI5Za6kR72uuqh0RX_EoLSMWwQ_xjZX7LlvDKWT"
+        "FIuMwWual3IEpXsY4R2hN4WWt6MLqoS6u1Wk13eMU06Fcwu6EKwbEFpVCSUS58W_8y81yKAAUT0VkQBfazSb8IpMqT8FQ3J2"
+        "Y60YC3lJGSu2BhVgDDzaV3NY16YNZDS6xULyCI10syQxqX_wypP9d0xsRig2gTGH4EcoqVeal8iYNVtJ61cTrKn7ZbBR9RY6"
+        "Fn86cy6afIUNLCC6lDaBGmpBrB7o0KcTIF9pNDzIQVU4mVa7mXzPkJfWGYTfeZBywEput3WOt7uMaLPpWoaNF6tiZZJioEOv"
+        "rIaDkSqa-TFtNzpkmsf32WgCBNBKoBpGwodnKCjf6USW0qLzwr6Dmp9KWD60aormMs0yQxMvAK2lRz4bhFKAqaRvJhbCqgJD"
+        "tgYZlnRUwzQqNoVZdjpkm6WfVzEegn6n15EMIrw_tVfSy39YKx7vhhqHF5N9dp5F55zuZiBOmDHClbR9WVPlVsiq8VPAR7VW"
+        "SBNQFQCpyk2NJUMU8mUNJzzSFbSJxyjVeyJDCH0ce7oFhGsI2alBRD8-0IXyCJKydlrrxm5cmo8WOrVMW3nAxBCvM0ve609M"
+        "OCDjYW-J83-0vDIISSnFVgLLsL27WTYrGXJW5D0rEnLmc8UZoE2rZr9YcLVE9ATPOG24aJnzvCfrQh9TMXbGG5Lb5AecbEmq"
+        "mCQ611BZAwbXCi-EYZTfSgHOAwY0OBVkxsxSGWUzkQjU-YDP1XTPqpMmEDrWCyuRklGMNJ6k8pCdwc73IIrw64yodqu6AEgk"
+        "ORaj80ifYylo-A-EiXvtU5cWtaQxYhHc1mUHdJ1vU7jGsrkbshca4HmvdjhO4Ccd80iE5gE08qOa8ke_rG3pc6p5xHGVpbgW"
+        "iBt6K4a7Mc7vuZmMy02N9rSN8QlheQSf1Swj21SF9gZy2XRpKiK3LET2M0xO4T6ltU0mlC2LMHo7NZ4Qs48yQQ1GxLZRphhc"
+        "C30SgBY2oItvxxoJOx0dcEVpkmq4m1lQi2rRMj0fk0RM1x2cIUQUQXq0xD7rrK-NyFjUCbFZMMTzyRJea8YyqpjdqjOhpYPh"
+        "UXzBBnDEhDvFQxwmOF_kImV4BQucuMcjhytLRV8L0gaye89Qi6RZhCyaYn1jTEK7J0u2RVNEM6h5FqSqoAOZinjSF0MrXMV8"
+        "M3kVuAU6iIqay8iEo8uBCHCdSW6O2opGwwYuUIRokZv0J10B5ktkG5VLFisScEp90KTs9FaTN8EwZ0QsHEzMi0_vh0nm1lTq"
+        "OUa_pchj62M3G83LmkkABEH56oi_FKBteJQguxVE3BhUYW2bdJhEAQPWWRofxs_H3J5bNEKdiE6leg2iGROrObulScYY3EpG"
+        "kocTFKDYKk5_Zp2RR3JKMDs_Vg_SRRJmibUQYmN3NIKASRXFJcVqq1DCGrnonUaRPlKXUTxt5Hog3z18DAG5qm9mZmVy")
+   :m2
+   (str "rAGyIJ6GNU-4UyN7XeD0-rE8f8v0M6YcAZNpYX_s8QuAU6LcwjaWvUskR2Gf9s--f1YOh8XmWdVqLlxNwEe7FIvUFxTWaBhO"
+        "X8NoTo3dekvqM5Ehz9z9xQttq7AxhwkDdYSuDNuJB9Wx4EMa_ZFuXacPdcWPk1pkDzb2OJ-dK69ZMliOOdkOmYynSwu1PoZO"
+        "0DjF3NmDtkU5_DFfePDzqd38e13fm1gVgBByPpPQfAK6CWZVeu2eN_9bnE4qG20d_qrBUWy0m49OkRO407cYB8NevLNSeZW2"
+        "ZrgFBmMADLxUqRPrRw1xSN8xjXuvahZfKWSyU1rNdiLg1VoO4ZvjkUjI2Ymg-isDYlNrZHgVy9MXSygB_25zX_d994s8-G4c"
+        "PAMn2SQi45Ti-4LALwcyAoqu9OSlaWYQALas-QpUUuK1_l8BZhAe1WmiOYLX2VWrOx3lUE3r3gMHUYeswjtNPspKk4k0xBNz"
+        "Zax4P9DoCMMsrRUDJJWewTImIwaU4i92Q84xUfIZXtBrq-vY_1NRRD0Mg8B7cZPabyWNx6_oaxVKDDOKvpaiyAAD6h4lLMOu"
+        "-kOh9wfYK_M-XOQaCBPIKechC1sMlKTbZnZMgFtdeSaR85wkmmehTKO9a3w0zjdOD1mt0Lopda7rZSI3fxQ4is_R1EfAjxwS"
+        "9iqfLyqq2gH-RxvlDp0tClhiNIcT-n93USjTUOqN98dqKodA1Hn6ueKD64rqJwQ9yfmrxYU3HgL3n7qBhkmmjXJa3BzzF_cZ"
+        "kQ2lgP7QHpxZPuytknbe9U529JfD-Jt1CKD8jUl50yUequF_57xusRGGAzc9qtUhh7LkwdWeY9U8EDFIa4x0EQkn4Gi33bK6"
+        "cc-qRJ3Grp8l8WMOS6dQS4f_zs_4oUh_i9HjI20U6v8x8yR2BFoafmZLNBByDe8vTsxO_DqWE1RUMvZ5N5AjvxECRWfqnkCq"
+        "T6vvqjA4HSy3kTLbzHTc5x2pc-7Q2NjLn7acgTiUhQZzFXv85-RH03Bsh_3Jh4AiwCfWMlBAjIbgLF_xVY1l30r37svF7VF4"
+        "SxS7awZ9jSb5TFz7kZou3YGHZrR-fF0N-jdym6kfPYTLzmZB1ZWSFAtBCXSRdOew-cHbvzgEQMV4YXrRoIYX9RsKXq-Vf0VJ"
+        "xtcYmz5JjLzsfFFCa8hc0c64zJD1fmIyapvN_qA4xu4mKOghMAkezl-Fydt7gWqJPkNef33c1dl22WsqainK3mkevTFVGl1x"
+        "cmUVvD9u_TbCM3HdectSunmDNi_8ZnXbWmnQwcufvxSqWMWA9AtMK6AXxKTPLCaA03R0j1MmChPSVoKk1_OQFl45lkDuC83h"
+        "rTDVeaPFuROUXw_jdyL6ebCNeToQlXQdlQEhLpe0LqbHlrL8Zc5WZ2v4dyAWPTCfcTomDhtS2RTP32ImfaCzG8BskcuLM_zM"
+        "hvtMl4tIQTH8L5P3WKJcHhEYQdDz2GzITq9_Qu4hrnN_uiTYPxVXQ_V_rWJXv7AglHPY7OyGng5ZA32DVCS6sK_LAWvOamTR"
+        "cvC3vIF-gOZzhWOYm25AcqLwm1VX-0LRbCv8OKKOKweqJF4vaalgKILeyTw0IiP-h9f97dxQ0FZB")
+   :m3 "aCWI-vTMpudxxCru3IIF5eNOxpSiqRlEhfyCaWez3okSfxdFL-DCpXHzhlYIH9uzYWV28Ef8Yv7BuhIqqX_wMIVBKlgODHNkqA"
+   :handshake-hash "oFVyQ4AWLeY_27c3cFeOobIYUBB41P9FHuCOjTrUozM"
+   :transport "H2CAK96w1ALrdoAn6qXY9P1uedRrZ6MA_fMx"})
+
+(defn- xxhfs-vector-initiator [v]
+  (a/go
+    (let [alice (unwrap (a/<! (keypair-from-private (codec/bytes->hex (:alice-static v)))))
+          bob (unwrap (a/<! (keypair-from-private (codec/bytes->hex (:bob-static v)))))
+          ephemeral (unwrap (a/<! (keypair-from-private (codec/bytes->hex (:alice-e v)))))
+          options {:prologue (:prologue v)}
+          first-message (unwrap (a/<! (noise/read-message
+                                       (noise/initialize-xxhfs :responder bob options)
+                                       (:m1 v))))]
+      (verify! (= "offer" (codec/bytes->str (:payload first-message)))
+               "Python message 1 contains the offer")
+      ;; After message 1 both peers have the same symmetric transcript. Use
+      ;; the recorded initiator secrets to replay Python's random message 2.
+      (assoc (noise/initialize-xxhfs :initiator alice
+                                     (assoc options :ephemeral-keypair ephemeral))
+             :step 1 :symmetric (get-in first-message [:state :symmetric])
+             :kem-private (:kem-private v)))))
+
+(defn- exercise-xxhfs-vector []
+  (a/go
+    (try
+      (let [v (into {} (map (fn [[k value]] [k (codec/b64url->bytes value)]) xxhfs-vector))
+            init (a/<! (xxhfs-vector-initiator v))
+            second-message (unwrap (a/<! (noise/read-message init (:m2 v))))
+            final-message (unwrap (a/<! (noise/write-message
+                                         (:state second-message)
+                                         (codec/str->bytes "initiator"))))
+            final-state (:state final-message)
+            opened (unwrap (a/<! (noise/decrypt-transport
+                                  (:receive (noise/transport-ciphers final-state))
+                                  (:transport v))))
+            bad-init (a/<! (xxhfs-vector-initiator v))
+            bad-message (flip-byte (:m2 v) 32)
+            rejected (a/<! (noise/read-message bad-init bad-message))
+            reused (a/<! (noise/read-message bad-init (:m2 v)))]
+        (verify! (= "responder" (codec/bytes->str (:payload second-message)))
+                 "Python message 2 authenticates and decapsulates")
+        (verify! (bytes= (:m3 v) (:message final-message)) "message 3 matches Python")
+        (verify! (bytes= (:handshake-hash v) (noise/handshake-hash final-state))
+                 "XXhfs transcript matches Python")
+        (verify! (= "application" (codec/bytes->str (:payload opened)))
+                 "Python transport ciphertext authenticates")
+        (verify! (= :noise/crypto-error (:type (ex-data rejected)))
+                 "tampered ekem1 is rejected")
+        (verify! (= "Noise state has already been consumed" (ex-message reused))
+                 "a failed ekem1 consumes the state"))
+      (catch #?(:clj Throwable :cljs :default) e e))))
+
+(deftest xxhfs-python-transcript
+  #?(:clj (let [pair (a/<!! (kem/generate-keypair))]
+            (when (or (kem-test/require-ml-kem?) (not= ::kem/unsupported (:type (ex-data pair))))
+              (let [result (a/<!! (exercise-xxhfs-vector))]
+                (is (true? result) (str result)))))
+     :cljs (async done
+                  (a/go
+                    (let [pair (a/<! (kem/generate-keypair))]
+                      (when (or (kem-test/require-ml-kem?) (not= ::kem/unsupported (:type (ex-data pair))))
+                        (let [result (a/<! (exercise-xxhfs-vector))]
+                          (is (true? result) (str result)))))
                     (done)))))
